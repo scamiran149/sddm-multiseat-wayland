@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly CRED_DIR="/etc/security/kwallet-tpm"
+readonly HOST_SECRET="/var/lib/systemd/credential.secret"
+readonly MAX_SECRET_BYTES=1023
+
+PASS1=""
+PASS2=""
+TMP_CRED=""
+
+cleanup() {
+    PASS1=""
+    PASS2=""
+    unset PASS1 PASS2
+    if [[ -n "$TMP_CRED" && -e "$TMP_CRED" ]]; then
+        rm -f -- "$TMP_CRED"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+usage() {
+    cat <<'EOF'
+Usage:
+  sudo tpm-kwallet-seal [username]          Enroll or update TPM-sealed KWallet password
+  sudo tpm-kwallet-seal --status [username] Show enrollment status (does not decrypt)
+  sudo tpm-kwallet-seal --remove [username] Remove enrolled TPM-sealed credential
+  tpm-kwallet-seal --help                   Show this help message
+
+If [username] is omitted, $SUDO_USER is used.
+EOF
+}
+
+die() {
+    printf 'tpm-kwallet-seal: error: %s\n' "$*" >&2
+    exit 1
+}
+
+validate_username() {
+    local user="$1"
+    if [[ ! "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+        die "invalid username '$user' (must match ^[a-z_][a-z0-9_-]{0,31}$)"
+    fi
+}
+
+require_root() {
+    if [[ "$EUID" -ne 0 ]]; then
+        die "must be run as root (use sudo)"
+    fi
+}
+
+resolve_uid() {
+    local user="$1"
+    local uid
+    if ! uid="$(id -u -- "$user" 2>/dev/null)"; then
+        die "user '$user' does not exist"
+    fi
+    if [[ ! "$uid" =~ ^[0-9]+$ ]] || (( uid < 1000 )); then
+        die "refusing to operate on system user '$user' (uid=$uid; requires uid >= 1000)"
+    fi
+    printf '%s' "$uid"
+}
+
+main() {
+    local mode="enroll"
+    local user_name=""
+
+    case "${1:-}" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --status)
+            mode="status"
+            shift
+            ;;
+        --remove)
+            mode="remove"
+            shift
+            ;;
+        --*)
+            die "unknown option: $1 (see --help)"
+            ;;
+    esac
+
+    if (( $# > 1 )); then
+        die "too many arguments (see --help)"
+    fi
+
+    user_name="${1:-${SUDO_USER:-}}"
+    if [[ -z "$user_name" ]]; then
+        die "username not specified and SUDO_USER is unset"
+    fi
+
+    validate_username "$user_name"
+    require_root
+
+    local user_uid
+    user_uid="$(resolve_uid "$user_name")"
+    local cred_path="$CRED_DIR/${user_name}.cred"
+
+    case "$mode" in
+        status)
+            if [[ -L "$cred_path" ]]; then
+                printf 'status: INVALID (symlink detected) path=%s\n' "$cred_path" >&2
+                exit 1
+            fi
+            if [[ ! -e "$cred_path" ]]; then
+                printf 'status: not enrolled for %s (uid=%s)\n' "$user_name" "$user_uid"
+                exit 1
+            fi
+            local meta
+            meta="$(stat -c 'mode=%a owner=%U:%G size=%s mtime=%y' -- "$cred_path")"
+            printf 'status: enrolled for %s (uid=%s) path=%s %s\n' \
+                "$user_name" "$user_uid" "$cred_path" "$meta"
+            local oct_mode owner_uid
+            oct_mode="$(stat -c '%a' -- "$cred_path")"
+            owner_uid="$(stat -c '%u' -- "$cred_path")"
+            if [[ "$oct_mode" != "600" || "$owner_uid" != "0" ]]; then
+                printf 'warning: expected mode=600 owner=root:root\n' >&2
+                exit 1
+            fi
+            exit 0
+            ;;
+        remove)
+            if [[ -e "$cred_path" || -L "$cred_path" ]]; then
+                rm -f -- "$cred_path"
+                printf 'Removed TPM credential for %s (%s)\n' "$user_name" "$cred_path"
+            else
+                printf 'No TPM credential present for %s\n' "$user_name"
+            fi
+            exit 0
+            ;;
+    esac
+
+    if [[ ! -c /dev/tpmrm0 ]]; then
+        die "TPM2 resource manager device /dev/tpmrm0 not found"
+    fi
+    if [[ ! -t 0 ]]; then
+        die "interactive TTY required for silent password prompt"
+    fi
+
+    umask 0077
+    install -d -m 0700 -o root -g root "$CRED_DIR"
+
+    if [[ ! -f "$HOST_SECRET" ]]; then
+        printf 'Initializing systemd host credential secret...\n' >&2
+        systemd-creds setup
+    fi
+
+    printf 'Enter login/KWallet password for %s: ' "$user_name" >&2
+    IFS= read -r -s PASS1
+    printf '\n' >&2
+
+    if [[ -z "$PASS1" ]]; then
+        die "password must not be empty"
+    fi
+
+    local expected_len
+    expected_len="$(printf '%s' "$PASS1" | wc -c)"
+    if (( expected_len == 0 || expected_len > MAX_SECRET_BYTES )); then
+        die "password length ($expected_len bytes) must be between 1 and $MAX_SECRET_BYTES bytes"
+    fi
+
+    printf 'Confirm login/KWallet password for %s: ' "$user_name" >&2
+    IFS= read -r -s PASS2
+    printf '\n' >&2
+
+    if [[ "$PASS1" != "$PASS2" ]]; then
+        die "passwords do not match"
+    fi
+    PASS2=""
+
+    TMP_CRED="$(mktemp "$CRED_DIR/.${user_name}.cred.XXXXXX")"
+
+    printf '%s' "$PASS1" | systemd-creds encrypt \
+        --with-key=host+tpm2 \
+        --newline=no \
+        --uid="$user_uid" \
+        --name="kwallet-${user_name}" \
+        - "$TMP_CRED"
+
+    if [[ ! -s "$TMP_CRED" ]]; then
+        die "encrypted credential output is empty"
+    fi
+
+    local dec_len
+    dec_len="$(systemd-creds decrypt \
+        --newline=no \
+        --uid="$user_uid" \
+        --name="kwallet-${user_name}" \
+        "$TMP_CRED" - | wc -c)"
+
+    if (( dec_len != expected_len )); then
+        die "round-trip verification failed (expected $expected_len bytes, got $dec_len bytes)"
+    fi
+
+    chown root:root -- "$TMP_CRED"
+    chmod 0600 -- "$TMP_CRED"
+    mv -f -- "$TMP_CRED" "$CRED_PATH"
+    TMP_CRED=""
+
+    printf 'Successfully sealed and verified TPM credential for %s (%s, %d bytes).\n' \
+        "$user_name" "$cred_path" "$expected_len"
+}
+
+main "$@"

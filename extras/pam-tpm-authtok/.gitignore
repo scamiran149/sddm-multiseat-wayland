@@ -1,0 +1,3 @@
+*.so
+*.o
+pam_chain_test

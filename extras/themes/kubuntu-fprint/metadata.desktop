@@ -1,0 +1,16 @@
+[SddmGreeterTheme]
+Name=Kubuntu Fingerprint
+Description=Kubuntu Breeze theme with parallel fingerprint authentication
+Author=KDE VDG, Kubuntu Focus Design
+Copyright=KDE VDG, Kubuntu Focus Design
+License=CC-BY-SA
+Type=sddm-theme
+Version=26.04.1
+Website=https://kubuntu.org
+Screenshot=preview.png
+MainScript=Main.qml
+ConfigFile=theme.conf
+Email=kubuntu-devel@lists.ubuntu.com
+Theme-Id=kubuntu-fprint
+Theme-API=2.0
+QtVersion=6
