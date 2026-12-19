@@ -1,3 +1,10 @@
+sddm (0.21.0+git20261118.d0937bc-1ubuntu1~multiseat3~biometric2) resolute; urgency=medium
+
+  * Remove legacy x11-common, xauth, xkb-data, and xserver-xorg | xserver
+    hard dependencies to match Wayland-only Ubuntu 26.04 (-2ubuntu3).
+
+ -- scamiran149 <scamiran149@users.noreply.github.com>  Sat, 19 Dec 2026 16:54:00 +0000
+
 sddm (0.21.0+git20261118.d0937bc-1ubuntu1~multiseat3~biometric1) resolute; urgency=medium
 
   * Merge upstream develop (d0937bc) and untrack generated debhelper files.

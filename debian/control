@@ -36,10 +36,6 @@ Package: sddm
 Architecture: any
 Depends: adduser,
          qml6-module-qtqml-workerscript,
-         x11-common,
-         xauth,
-         xkb-data,
-         xserver-xorg | xserver,
          ${misc:Depends},
          ${qml6:Depends},
          ${shlibs:Depends},

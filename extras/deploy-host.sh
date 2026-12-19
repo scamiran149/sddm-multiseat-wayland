@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-DEB_PATH="${REPO_DIR}/../sddm_0.21.0+git20261118.d0937bc-1ubuntu1~multiseat3~biometric1_amd64.deb"
+DEB_PATH="${REPO_DIR}/../sddm_0.21.0+git20261118.d0937bc-1ubuntu1~multiseat3~biometric2_amd64.deb"
 CONF_DIR="/etc/sddm.conf.d"
 CONF_PATH="${CONF_DIR}/30-biometric.conf"
 
