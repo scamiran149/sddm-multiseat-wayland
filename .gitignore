@@ -11,6 +11,8 @@
 /debian/sddm-theme-*/
 /debian/tmp/
 /debian/*substvars
+/debian/*.debhelper
+/debian/*.debhelper.log
 /debian/debhelper-build-stamp
 /debian/files
 /data/themes/debian-elarun/
