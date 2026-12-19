@@ -37,7 +37,9 @@ namespace SDDM {
         Q_PROPERTY(bool     canReboot       READ canReboot      NOTIFY canRebootChanged)
         Q_PROPERTY(bool     canSuspend      READ canSuspend     NOTIFY canSuspendChanged)
         Q_PROPERTY(bool     canHibernate    READ canHibernate   NOTIFY canHibernateChanged)
-        Q_PROPERTY(bool     canHybridSleep  READ canHybridSleep NOTIFY canHybridSleepChanged)
+        Q_PROPERTY(bool     canHybridSleep      READ canHybridSleep     NOTIFY canHybridSleepChanged)
+        Q_PROPERTY(bool     biometricAvailable  READ biometricAvailable NOTIFY biometricAvailableChanged)
+        Q_PROPERTY(int      biometricState      READ biometricState     NOTIFY biometricStateChanged)
 
     public:
         explicit GreeterProxy(const QString &socket, QObject *parent = 0);
@@ -50,10 +52,15 @@ namespace SDDM {
         bool canSuspend() const;
         bool canHibernate() const;
         bool canHybridSleep() const;
+        bool biometricAvailable() const;
+        int biometricState() const;
 
         bool isConnected() const;
 
         void setSessionModel(SessionModel *model);
+        void setTestMode(bool testing);
+
+        Q_INVOKABLE void simulateBiometricEvent(const QString &kind, const QString &message = QString());
 
     public slots:
         void powerOff();
@@ -63,6 +70,10 @@ namespace SDDM {
         void hybridSleep();
 
         void login(const QString &user, const QString &password, const int sessionIndex) const;
+        void startBiometric(const QString &user, int sessionIndex);
+        void stopBiometric();
+        void pauseBiometricForIdle();
+        void resumeBiometricFromIdle();
 
     private slots:
         void connected();
@@ -78,6 +89,10 @@ namespace SDDM {
         void canSuspendChanged(bool canSuspend);
         void canHibernateChanged(bool canHibernate);
         void canHybridSleepChanged(bool canHybridSleep);
+        void biometricAvailableChanged(bool available);
+        void biometricStateChanged(int state);
+        void biometricInfoMessage(const QString &message);
+        void biometricErrorMessage(const QString &message);
 
         void socketDisconnected();
         void loginFailed();

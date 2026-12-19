@@ -64,10 +64,13 @@ namespace SDDM {
         QLocalSocket *socket { nullptr };
         QString displayServerCmd;
         QString sessionPath { };
+        QString service { };
         QString user { };
         QByteArray cookie { };
         bool autologin { false };
         bool greeter { false };
+        bool stopping { false };
+        bool sessionOpened { false };
         QProcessEnvironment environment { };
         qint64 id { 0 };
         static qint64 lastId;
@@ -195,6 +198,7 @@ namespace SDDM {
                 case SESSION_STATUS: {
                     bool status;
                     str >> status;
+                    sessionOpened = status;
                     Q_EMIT auth->sessionStarted(status);
                     str.reset();
                     str << SESSION_STATUS;
@@ -219,10 +223,16 @@ namespace SDDM {
 
     void Auth::Private::childExited(int exitCode, QProcess::ExitStatus exitStatus) {
         if (exitStatus != QProcess::NormalExit) {
-            qWarning("Auth: sddm-helper (%s) crashed (exit code %d)",
-                     qPrintable(child->arguments().join(QLatin1Char(' '))),
-                     HelperExitStatus(exitStatus));
-            Q_EMIT qobject_cast<Auth*>(parent())->error(child->errorString(), ERROR_INTERNAL);
+            if (!stopping) {
+                qWarning("Auth: sddm-helper (%s) crashed (exit code %d)",
+                         qPrintable(child->arguments().join(QLatin1Char(' '))),
+                         HelperExitStatus(exitStatus));
+                Q_EMIT qobject_cast<Auth*>(parent())->error(child->errorString(), ERROR_INTERNAL);
+            } else {
+                qDebug("Auth: sddm-helper (%s) stopped (exit code %d)",
+                       qPrintable(child->arguments().join(QLatin1Char(' '))),
+                       HelperExitStatus(exitStatus));
+            }
         }
 
         if (exitCode == HELPER_SUCCESS)
@@ -234,7 +244,8 @@ namespace SDDM {
     }
 
     void Auth::Private::childError(QProcess::ProcessError error) {
-        Q_UNUSED(error);
+        if (stopping && error == QProcess::Crashed)
+            return;
         Q_EMIT qobject_cast<Auth*>(parent())->error(child->errorString(), ERROR_INTERNAL);
     }
 
@@ -289,6 +300,10 @@ namespace SDDM {
         return d->sessionPath;
     }
 
+    const QString &Auth::service() const {
+        return d->service;
+    }
+
     const QString &Auth::user() const {
         return d->user;
     }
@@ -311,6 +326,10 @@ namespace SDDM {
 
     void Auth::insertEnvironment(const QString &key, const QString &value) {
         d->environment.insert(key, value);
+    }
+
+    void Auth::clearEnvironment() {
+        d->environment = QProcessEnvironment();
     }
 
     void Auth::setCookie(const QByteArray& cookie) {
@@ -357,6 +376,13 @@ namespace SDDM {
         }
     }
 
+    void Auth::setService(const QString &service) {
+        if (service != d->service) {
+            d->service = service;
+            Q_EMIT serviceChanged();
+        }
+    }
+
     void Auth::setVerbose(bool on) {
         if (on != verbose()) {
             if (on)
@@ -368,6 +394,8 @@ namespace SDDM {
     }
 
     void Auth::start() {
+        d->stopping = false;
+        d->sessionOpened = false;
         QStringList args;
         args << QStringLiteral("--socket") << SocketServer::instance()->fullServerName();
         args << QStringLiteral("--id") << QString::number(d->id);
@@ -375,6 +403,8 @@ namespace SDDM {
             args << QStringLiteral("--start") << d->sessionPath;
         if (!d->user.isEmpty())
             args << QStringLiteral("--user") << d->user;
+        if (!d->service.isEmpty())
+            args << QStringLiteral("--service") << d->service;
         if (d->autologin)
             args << QStringLiteral("--autologin");
         if (!d->displayServerCmd.isEmpty())
@@ -389,10 +419,12 @@ namespace SDDM {
             return;
         }
 
+        d->stopping = true;
         d->child->terminate();
 
         // wait for finished
-        if (!d->child->waitForFinished(5000))
+        const int timeoutMs = d->sessionOpened ? 5000 : 500;
+        if (!d->child->waitForFinished(timeoutMs))
             d->child->kill();
     }
 }

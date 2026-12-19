@@ -49,12 +49,20 @@ namespace SDDM {
         void informationMessage(QLocalSocket *socket, const QString &message);
         void loginFailed(QLocalSocket *socket);
         void loginSucceeded(QLocalSocket *socket);
+        void biometricAvailable(QLocalSocket *socket, bool available);
+        void biometricStateChanged(QLocalSocket *socket, quint32 state);
+        void biometricInfoMessage(QLocalSocket *socket, const QString &message);
+        void biometricErrorMessage(QLocalSocket *socket, const QString &message);
 
     signals:
         void login(QLocalSocket *socket,
                    const QString &user, const QString &password,
                    const Session &session);
+        void startBiometric(QLocalSocket *socket,
+                            const QString &user, const Session &session);
+        void stopBiometric(QLocalSocket *socket);
         void connected();
+        void greeterConnected(QLocalSocket *socket);
 
     private:
         QLocalServer *m_server { nullptr };

@@ -58,6 +58,10 @@ namespace SDDM {
         m_greeter = on;
     }
 
+    void Backend::setService(const QString &service) {
+        m_service = service;
+    }
+
     bool Backend::openSession() {
         QProcessEnvironment env = m_app->session()->processEnvironment();
         struct passwd *pw;

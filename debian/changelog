@@ -1,3 +1,13 @@
+sddm (0.21.0+git20261118.d0937bc-1ubuntu1~multiseat3~biometric1) resolute; urgency=medium
+
+  * Merge upstream develop (d0937bc) and untrack generated debhelper files.
+  * Support custom PAM --service and fast pre-session SIGTERM cancellation.
+  * Add parallel biometric authentication daemon/greeter support with
+    multiseat gating, fprintd enrollment checks, and DPMS idle pause/resume.
+  * Add sddm-fingerprint PAM service configuration.
+
+ -- scamiran149 <scamiran149@users.noreply.github.com>  Sat, 19 Dec 2026 16:30:00 +0000
+
 sddm (0.21.0+git20250502.4fe234b-3ubuntu1~multiseat2~ppa1) resolute; urgency=medium
 
   * Build for Ubuntu 26.04 LTS.

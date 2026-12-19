@@ -29,10 +29,14 @@
 #include "Seat.h"
 #include "SocketServer.h"
 #include "Greeter.h"
+#include "Messages.h"
 #include "Utils.h"
 
 #include <QDebug>
 #include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QTextStream>
 #include <QTimer>
 #include <QLocalSocket>
 
@@ -45,6 +49,7 @@
 
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QDBusObjectPath>
 #include <QDBusReply>
 
 #include "Login1Manager.h"
@@ -87,6 +92,22 @@ namespace SDDM {
         return VirtualTerminal::setUpNewVt();
     }
 
+    QString findPamServiceFile(const QString &service) {
+        if (service.isEmpty() || service.contains(QLatin1Char('/')) || service.contains(QStringLiteral("..")))
+            return QString();
+        const QStringList dirs = {
+            QStringLiteral("/etc/pam.d"),
+            QStringLiteral("/usr/lib/pam.d")
+        };
+        for (const QString &dir : dirs) {
+            const QString path = QStringLiteral("%1/%2").arg(dir, service);
+            const QFileInfo info(path);
+            if (info.exists() && info.isFile())
+                return path;
+        }
+        return QString();
+    }
+
     Display::DisplayServerType Display::defaultDisplayServerType()
     {
         const QString &displayServerType = mainConfig.DisplayServer.get().toLower();
@@ -109,6 +130,7 @@ namespace SDDM {
         : QObject(parent),
         m_displayServerType(serverType),
         m_auth(new Auth(this)),
+        m_biometricAuth(new Auth(this)),
         m_seat(parent),
         m_socketServer(new SocketServer(this)),
         m_greeter(new Greeter(this))
@@ -148,12 +170,24 @@ namespace SDDM {
         connect(m_auth, &Auth::info, this, &Display::slotAuthInfo);
         connect(m_auth, &Auth::error, this, &Display::slotAuthError);
 
+        // respond to parallel biometric authentication requests
+        m_biometricAuth->setVerbose(true);
+        connect(m_biometricAuth, &Auth::requestChanged, this, &Display::slotBiometricRequestChanged);
+        connect(m_biometricAuth, &Auth::authentication, this, &Display::slotBiometricAuthenticationFinished);
+        connect(m_biometricAuth, &Auth::sessionStarted, this, &Display::slotBiometricSessionStarted);
+        connect(m_biometricAuth, &Auth::finished, this, &Display::slotBiometricHelperFinished);
+        connect(m_biometricAuth, &Auth::info, this, &Display::slotBiometricAuthInfo);
+        connect(m_biometricAuth, &Auth::error, this, &Display::slotBiometricAuthError);
+
         // restart display after display server ended
         connect(m_displayServer, &DisplayServer::started, this, &Display::displayServerStarted);
         connect(m_displayServer, &DisplayServer::stopped, this, &Display::stop);
 
-        // connect login signal
+        // connect login and biometric signals
+        connect(m_socketServer, &SocketServer::greeterConnected, this, &Display::slotGreeterConnected);
         connect(m_socketServer, &SocketServer::login, this, &Display::login);
+        connect(m_socketServer, &SocketServer::startBiometric, this, &Display::startBiometric);
+        connect(m_socketServer, &SocketServer::stopBiometric, this, &Display::stopBiometric);
 
         // connect login result signals
         connect(this, &Display::loginFailed, m_socketServer, &SocketServer::loginFailed);
@@ -196,6 +230,7 @@ namespace SDDM {
 
     Display::~Display() {
         disconnect(m_auth, &Auth::finished, this, &Display::slotHelperFinished);
+        disconnect(m_biometricAuth, &Auth::finished, this, &Display::slotBiometricHelperFinished);
         stop();
     }
 
@@ -210,7 +245,7 @@ namespace SDDM {
     }
 
     int Display::terminalId() const {
-        return m_auth->isActive() ? m_sessionTerminalId : m_terminalId;
+        return (m_auth->isActive() || m_biometricActiveSession) ? m_sessionTerminalId : m_terminalId;
     }
 
     const QString &Display::name() const {
@@ -313,6 +348,11 @@ namespace SDDM {
 
         m_auth->stop();
 
+        m_biometricStopping = true;
+        m_biometricActiveSession = false;
+        m_biometricAuth->stop();
+        m_biometricStopping = false;
+
         // stop socket server
         m_socketServer->stop();
 
@@ -321,8 +361,9 @@ namespace SDDM {
         m_displayServer->stop();
         m_displayServer->blockSignals(false);
 
-        // reset flag
+        // reset flags
         m_started = false;
+        m_sessionEstablished = false;
 
         // emit signal
         emit stopped();
@@ -331,6 +372,9 @@ namespace SDDM {
     void Display::login(QLocalSocket *socket,
                         const QString &user, const QString &password,
                         const Session &session) {
+        if (m_sessionEstablished)
+            return;
+
         m_socket = socket;
 
         //the SDDM user has special privileges that skip password checking so that we can load the greeter
@@ -342,6 +386,141 @@ namespace SDDM {
 
         // authenticate
         startAuth(user, password, session);
+    }
+
+    bool Display::isBiometricSeatAllowed() const {
+        if (!mainConfig.Biometric.EnableFingerprint.get())
+            return false;
+        const QString pamService = mainConfig.Biometric.PamService.get();
+        if (pamService.isEmpty())
+            return false;
+        if (!mainConfig.Biometric.AllowedSeats.get().contains(seat()->name()))
+            return false;
+        return !findPamServiceFile(pamService).isEmpty();
+    }
+
+    bool Display::isBiometricAvailableForUser(const QString &user) const {
+        if (user.isEmpty() || user == QLatin1String("sddm"))
+            return false;
+        if (!isBiometricSeatAllowed())
+            return false;
+
+        const QString pamPath = findPamServiceFile(mainConfig.Biometric.PamService.get());
+        QFile pamFile(pamPath);
+        if (!pamFile.open(QIODevice::ReadOnly | QIODevice::Text))
+            return false;
+
+        bool hasAuthLine = false;
+        bool usesFprintd = false;
+        QTextStream in(&pamFile);
+        const QRegularExpression whitespace(QStringLiteral("\\s+"));
+        while (!in.atEnd()) {
+            const QString line = in.readLine().trimmed();
+            if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+                continue;
+            const QStringList parts = line.split(whitespace, Qt::SkipEmptyParts);
+            if (parts.size() < 3)
+                continue;
+            const QString type = parts[0];
+            if (type != QLatin1String("auth") && type != QLatin1String("-auth"))
+                continue;
+            hasAuthLine = true;
+            for (int i = 1; i < parts.size(); ++i) {
+                if (parts[i].startsWith(QLatin1Char('#')))
+                    break;
+                if (parts[i].contains(QStringLiteral("pam_fprintd.so"))) {
+                    usesFprintd = true;
+                    break;
+                }
+            }
+            if (usesFprintd)
+                break;
+        }
+
+        if (!hasAuthLine)
+            return false;
+        if (!usesFprintd)
+            return true;
+
+        QDBusConnection bus = QDBusConnection::systemBus();
+        if (!bus.isConnected())
+            return false;
+
+        const QDBusMessage getDeviceMsg = QDBusMessage::createMethodCall(
+            QStringLiteral("net.reactivated.Fprint"),
+            QStringLiteral("/net/reactivated/Fprint/Manager"),
+            QStringLiteral("net.reactivated.Fprint.Manager"),
+            QStringLiteral("GetDefaultDevice"));
+        const QDBusReply<QDBusObjectPath> deviceReply(bus.call(getDeviceMsg, QDBus::Block, 1500));
+        if (!deviceReply.isValid() || deviceReply.value().path().isEmpty())
+            return false;
+
+        QDBusMessage listMsg = QDBusMessage::createMethodCall(
+            QStringLiteral("net.reactivated.Fprint"),
+            deviceReply.value().path(),
+            QStringLiteral("net.reactivated.Fprint.Device"),
+            QStringLiteral("ListEnrolledFingers"));
+        listMsg << user;
+        const QDBusReply<QStringList> listReply(bus.call(listMsg, QDBus::Block, 1500));
+        if (!listReply.isValid())
+            return false;
+
+        return !listReply.value().isEmpty();
+    }
+
+    void Display::slotGreeterConnected(QLocalSocket *socket) {
+        m_greeterSocket = socket;
+        m_socketServer->biometricAvailable(socket, isBiometricSeatAllowed());
+    }
+
+    void Display::startBiometric(QLocalSocket *socket, const QString &user, const Session &session) {
+        m_greeterSocket = socket;
+
+        if (m_sessionEstablished || m_biometricActiveSession)
+            return;
+
+        if (user.isEmpty() || user == QLatin1String("sddm")
+            || !session.isValid() || session.xdgSessionType().isEmpty() || session.exec().isEmpty()
+            || !isBiometricAvailableForUser(user)) {
+            stopBiometric(socket);
+            return;
+        }
+
+        if (m_biometricAuth->isActive()) {
+            m_biometricStopping = true;
+            m_biometricAuth->stop();
+        }
+        m_biometricStopping = false;
+
+        m_biometricSession = session;
+        m_biometricReuseSessionId = findReuseSessionId(user);
+
+        m_biometricAuth->clearEnvironment();
+        m_biometricAuth->setService(mainConfig.Biometric.PamService.get());
+        m_biometricAuth->setUser(user);
+        m_biometricAuth->setSession(m_biometricReuseSessionId.isNull() ? session.exec() : QString());
+        if (session.xdgSessionType() == QLatin1String("x11") && m_displayServerType != X11DisplayServerType) {
+            m_biometricAuth->setDisplayServerCommand(XorgUserDisplayServer::command(this));
+        } else {
+            m_biometricAuth->setDisplayServerCommand(QString());
+        }
+        m_biometricAuth->start();
+
+        if (m_greeterSocket)
+            m_socketServer->biometricStateChanged(m_greeterSocket, BiometricRunning);
+    }
+
+    void Display::stopBiometric(QLocalSocket *socket) {
+        Q_UNUSED(socket);
+        if (m_biometricActiveSession)
+            return;
+
+        m_biometricStopping = true;
+        m_biometricAuth->stop();
+        m_biometricStopping = false;
+
+        if (m_greeterSocket)
+            m_socketServer->biometricStateChanged(m_greeterSocket, BiometricIdle);
     }
 
     QString Display::findGreeterTheme() const {
@@ -385,50 +564,31 @@ namespace SDDM {
         return false;
     }
 
-    bool Display::startAuth(const QString &user, const QString &password, const Session &session) {
-
-        if (m_auth->isActive()) {
-            qWarning() << "Existing authentication ongoing, aborting";
-            return false;
-        }
-
-        m_passPhrase = password;
-
-        // sanity check
-        if (!session.isValid()) {
-            qCritical() << "Invalid session" << session.fileName();
-            return false;
-        }
-        if (session.xdgSessionType().isEmpty()) {
-            qCritical() << "Failed to find XDG session type for session" << session.fileName();
-            return false;
-        }
-        if (session.exec().isEmpty()) {
-            qCritical() << "Failed to find command for session" << session.fileName();
-            return false;
-        }
-
-        m_reuseSessionId = QString();
-
+    QString Display::findReuseSessionId(const QString &user) const {
         if (Logind::isAvailable() && mainConfig.Users.ReuseSession.get()) {
             OrgFreedesktopLogin1ManagerInterface manager(Logind::serviceName(), Logind::managerPath(), QDBusConnection::systemBus());
             auto reply = manager.ListSessions();
             reply.waitForFinished();
 
+            const QString biometricService = mainConfig.Biometric.PamService.get();
             const auto info = reply.value();
-            for(const SessionInfo &s : reply.value()) {
+            for (const SessionInfo &s : info) {
                 if (s.userName == user) {
                     OrgFreedesktopLogin1SessionInterface session(Logind::serviceName(), s.sessionPath.path(), QDBusConnection::systemBus());
-                    if (session.service() == QLatin1String("sddm") && session.state() == QLatin1String("online")) {
-                        m_reuseSessionId = s.sessionId;
-                        break;
+                    const QString service = session.service();
+                    if ((service == QLatin1String("sddm") || (!biometricService.isEmpty() && service == biometricService))
+                        && session.state() == QLatin1String("online")) {
+                        return s.sessionId;
                     }
                 }
             }
         }
+        return QString();
+    }
 
+    void Display::prepareSessionLaunch(Auth *auth, const Session &session) {
         // save session desktop file name, we'll use it to set the
-        // last session later, in slotAuthenticationFinished()
+        // last session later, in slotAuthenticationFinished() / slotBiometricAuthenticationFinished()
         m_sessionName = session.fileName();
 
         m_sessionTerminalId = m_terminalId;
@@ -461,18 +621,61 @@ namespace SDDM {
 #endif
 
         if (session.xdgSessionType() == QLatin1String("x11")) {
-          if (m_displayServerType == X11DisplayServerType)
-            env.insert(QStringLiteral("DISPLAY"), name());
-          else
-            m_auth->setDisplayServerCommand(XorgUserDisplayServer::command(this));
+            if (m_displayServerType == X11DisplayServerType)
+                env.insert(QStringLiteral("DISPLAY"), name());
+            else
+                auth->setDisplayServerCommand(XorgUserDisplayServer::command(this));
         } else {
-            m_auth->setDisplayServerCommand(QStringLiteral());
-	}
-        m_auth->setUser(user);
-        if (m_reuseSessionId.isNull()) {
-            m_auth->setSession(session.exec());
+            auth->setDisplayServerCommand(QStringLiteral());
         }
-        m_auth->insertEnvironment(env);
+        auth->insertEnvironment(env);
+    }
+
+    void Display::saveLastUserAndSession(const QString &user) {
+        if (mainConfig.Users.RememberLastUser.get())
+            stateConfig.Last.User.set(user);
+        else
+            stateConfig.Last.User.setDefault();
+        if (mainConfig.Users.RememberLastSession.get())
+            stateConfig.Last.Session.set(m_sessionName);
+        else
+            stateConfig.Last.Session.setDefault();
+        stateConfig.save();
+    }
+
+    bool Display::startAuth(const QString &user, const QString &password, const Session &session) {
+
+        if (m_sessionEstablished) {
+            return false;
+        }
+
+        if (m_auth->isActive()) {
+            qWarning() << "Existing authentication ongoing, aborting";
+            return false;
+        }
+
+        m_passPhrase = password;
+
+        // sanity check
+        if (!session.isValid()) {
+            qCritical() << "Invalid session" << session.fileName();
+            return false;
+        }
+        if (session.xdgSessionType().isEmpty()) {
+            qCritical() << "Failed to find XDG session type for session" << session.fileName();
+            return false;
+        }
+        if (session.exec().isEmpty()) {
+            qCritical() << "Failed to find command for session" << session.fileName();
+            return false;
+        }
+
+        m_reuseSessionId = findReuseSessionId(user);
+
+        m_auth->clearEnvironment();
+        prepareSessionLaunch(m_auth, session);
+        m_auth->setUser(user);
+        m_auth->setSession(m_reuseSessionId.isNull() ? session.exec() : QString());
         m_auth->start();
 
         return true;
@@ -485,6 +688,18 @@ namespace SDDM {
         }
 
         if (success) {
+            if (m_sessionEstablished) {
+                m_auth->stop();
+                m_socket = nullptr;
+                return;
+            }
+            m_sessionEstablished = true;
+            m_biometricStopping = true;
+            m_biometricAuth->stop();
+            m_biometricStopping = false;
+            if (m_greeterSocket)
+                m_socketServer->biometricStateChanged(m_greeterSocket, BiometricIdle);
+
             qDebug() << "Authentication for user " << user << " successful";
 
             if (!m_reuseSessionId.isNull()) {
@@ -497,15 +712,7 @@ namespace SDDM {
             }
 
             // save last user and last session
-            if (mainConfig.Users.RememberLastUser.get())
-                stateConfig.Last.User.set(m_auth->user());
-            else
-                stateConfig.Last.User.setDefault();
-            if (mainConfig.Users.RememberLastSession.get())
-                stateConfig.Last.Session.set(m_sessionName);
-            else
-                stateConfig.Last.Session.setDefault();
-            stateConfig.save();
+            saveLastUserAndSession(m_auth->user());
 
             if (m_socket)
                 emit loginSucceeded(m_socket);
@@ -537,6 +744,9 @@ namespace SDDM {
     }
 
     void Display::slotHelperFinished(Auth::HelperExitStatus status) {
+        if (m_biometricActiveSession)
+            return;
+
         // Don't restart greeter and display server unless sddm-helper exited
         // with an internal error or the user session finished successfully,
         // we want to avoid greeter from restarting when an authentication
@@ -562,5 +772,90 @@ namespace SDDM {
         if (success) {
             QTimer::singleShot(5000, m_greeter, &Greeter::stop);
         }
+    }
+
+    void Display::slotBiometricRequestChanged() {
+        if (m_biometricAuth->request()->prompts().isEmpty())
+            return;
+        qWarning() << "Biometric authentication requested interactive prompt, pausing";
+        m_biometricStopping = true;
+        m_biometricAuth->stop();
+        m_biometricStopping = false;
+        if (m_greeterSocket)
+            m_socketServer->biometricStateChanged(m_greeterSocket, BiometricPaused);
+    }
+
+    void Display::slotBiometricAuthenticationFinished(const QString &user, bool success) {
+        if (!success) {
+            qDebug() << "Biometric authentication for user" << user << "did not succeed";
+            return;
+        }
+
+        if (m_sessionEstablished) {
+            m_biometricStopping = true;
+            m_biometricAuth->stop();
+            m_biometricStopping = false;
+            return;
+        }
+
+        m_sessionEstablished = true;
+        m_biometricActiveSession = true;
+        m_socket = nullptr;
+        m_auth->stop();
+
+        qDebug() << "Biometric authentication for user" << user << "successful";
+
+        m_reuseSessionId = m_biometricReuseSessionId;
+        prepareSessionLaunch(m_biometricAuth, m_biometricSession);
+
+        if (!m_reuseSessionId.isNull()) {
+            OrgFreedesktopLogin1ManagerInterface manager(Logind::serviceName(), Logind::managerPath(), QDBusConnection::systemBus());
+            manager.UnlockSession(m_reuseSessionId);
+            manager.ActivateSession(m_reuseSessionId);
+        } else {
+            if (qobject_cast<XorgDisplayServer *>(m_displayServer))
+                m_biometricAuth->setCookie(qobject_cast<XorgDisplayServer *>(m_displayServer)->cookie());
+        }
+
+        saveLastUserAndSession(m_biometricAuth->user());
+
+        if (m_greeterSocket) {
+            m_socketServer->biometricStateChanged(m_greeterSocket, BiometricAuthenticated);
+            emit loginSucceeded(m_greeterSocket);
+        }
+    }
+
+    void Display::slotBiometricSessionStarted(bool success) {
+        qDebug() << "Biometric session started" << success;
+        if (success) {
+            QTimer::singleShot(5000, m_greeter, &Greeter::stop);
+        }
+    }
+
+    void Display::slotBiometricHelperFinished(Auth::HelperExitStatus status) {
+        if (m_biometricActiveSession) {
+            if (status != Auth::HELPER_AUTH_ERROR)
+                stop();
+            return;
+        }
+        if (m_biometricStopping) {
+            m_biometricStopping = false;
+            return;
+        }
+        if (!m_sessionEstablished && m_greeterSocket) {
+            m_socketServer->biometricStateChanged(m_greeterSocket, BiometricPaused);
+        }
+    }
+
+    void Display::slotBiometricAuthInfo(const QString &message, Auth::Info info) {
+        qDebug() << "Biometric authentication information:" << info << message;
+        if (m_greeterSocket)
+            m_socketServer->biometricInfoMessage(m_greeterSocket, message);
+    }
+
+    void Display::slotBiometricAuthError(const QString &message, Auth::Error error) {
+        qWarning() << "Biometric authentication error:" << error << message;
+        if (m_greeterSocket)
+            m_socketServer->biometricErrorMessage(m_greeterSocket, message);
     }
 }

@@ -30,7 +30,9 @@ namespace SDDM {
         Reboot,
         Suspend,
         Hibernate,
-        HybridSleep
+        HybridSleep,
+        StartBiometric,
+        StopBiometric
     };
 
     enum class DaemonMessages {
@@ -39,6 +41,17 @@ namespace SDDM {
         LoginSucceeded,
         LoginFailed,
         InformationMessage,
+        BiometricAvailable,
+        BiometricStateChanged,
+        BiometricInfoMessage,
+        BiometricErrorMessage,
+    };
+
+    enum BiometricState : quint32 {
+        BiometricIdle = 0,
+        BiometricRunning = 1,
+        BiometricPaused = 2,
+        BiometricAuthenticated = 3
     };
 
     enum Capability {

@@ -46,6 +46,12 @@
 #include <signal.h>
 
 namespace SDDM {
+    namespace {
+        void fastSigtermHandler(int) {
+            _exit(Auth::HELPER_AUTH_ERROR);
+        }
+    }
+
     HelperApp::HelperApp(int& argc, char** argv)
             : QCoreApplication(argc, argv)
             , m_backend(Backend::get(this))
@@ -101,6 +107,16 @@ namespace SDDM {
             m_user = args[pos + 1];
         }
 
+        if ((pos = args.indexOf(QStringLiteral("--service"))) >= 0) {
+            if (pos >= args.length() - 1) {
+                qCritical() << "This application is not supposed to be executed manually";
+                exit(Auth::HELPER_OTHER_ERROR);
+                return;
+            }
+            m_service = args[pos + 1];
+            m_backend->setService(m_service);
+        }
+
         if ((pos = args.indexOf(QStringLiteral("--display-server"))) >= 0) {
             if (pos >= args.length() - 1) {
                 qCritical() << "This application is not supposed to be executed manually";
@@ -137,14 +153,23 @@ namespace SDDM {
         if (str.status() != QDataStream::Ok)
             qCritical() << "Couldn't write initial message:" << str.status();
 
+        struct sigaction fastExitAct = { };
+        struct sigaction oldTermAct = { };
+        fastExitAct.sa_handler = fastSigtermHandler;
+        sigemptyset(&fastExitAct.sa_mask);
+        fastExitAct.sa_flags = 0;
+        const bool installedFastTerm = (sigaction(SIGTERM, &fastExitAct, &oldTermAct) == 0);
+
         if (!m_backend->start(m_user)) {
             authenticated(QString());
 
-            // write failed login to btmp
-            const QProcessEnvironment env = m_session->processEnvironment();
-            const QString displayId = env.value(QStringLiteral("DISPLAY"));
-            const QString vt = env.value(QStringLiteral("XDG_VTNR"));
-            utmpLogin(vt, displayId, m_user, 0, false);
+            // write failed login to btmp (skip for custom biometric service so idle timeouts don't spam btmp)
+            if (m_service.isEmpty()) {
+                const QProcessEnvironment env = m_session->processEnvironment();
+                const QString displayId = env.value(QStringLiteral("DISPLAY"));
+                const QString vt = env.value(QStringLiteral("XDG_VTNR"));
+                utmpLogin(vt, displayId, m_user, 0, false);
+            }
 
             exit(Auth::HELPER_AUTH_ERROR);
             return;
@@ -154,15 +179,20 @@ namespace SDDM {
         if (!m_backend->authenticate()) {
             authenticated(QString());
 
-            // write failed login to btmp
-            const QProcessEnvironment env = m_session->processEnvironment();
-            const QString displayId = env.value(QStringLiteral("DISPLAY"));
-            const QString vt = env.value(QStringLiteral("XDG_VTNR"));
-            utmpLogin(vt, displayId, m_user, 0, false);
+            // write failed login to btmp (skip for custom biometric service so idle timeouts don't spam btmp)
+            if (m_service.isEmpty()) {
+                const QProcessEnvironment env = m_session->processEnvironment();
+                const QString displayId = env.value(QStringLiteral("DISPLAY"));
+                const QString vt = env.value(QStringLiteral("XDG_VTNR"));
+                utmpLogin(vt, displayId, m_user, 0, false);
+            }
 
             exit(Auth::HELPER_AUTH_ERROR);
             return;
         }
+
+        if (installedFastTerm)
+            sigaction(SIGTERM, &oldTermAct, nullptr);
 
         m_user = m_backend->userName();
         QProcessEnvironment env = authenticated(m_user);

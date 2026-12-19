@@ -72,6 +72,9 @@ namespace SDDM {
         void login(QLocalSocket *socket,
                    const QString &user, const QString &password,
                    const Session &session);
+        void startBiometric(QLocalSocket *socket,
+                            const QString &user, const Session &session);
+        void stopBiometric(QLocalSocket *socket);
         void displayServerStarted();
 
     signals:
@@ -87,6 +90,11 @@ namespace SDDM {
 
         bool startAuth(const QString &user, const QString &password,
                        const Session &session);
+        bool isBiometricSeatAllowed() const;
+        bool isBiometricAvailableForUser(const QString &user) const;
+        QString findReuseSessionId(const QString &user) const;
+        void prepareSessionLaunch(Auth *auth, const Session &session);
+        void saveLastUserAndSession(const QString &user);
 
         void startSocketServerAndGreeter();
         bool handleAutologinFailure();
@@ -94,6 +102,9 @@ namespace SDDM {
         DisplayServerType m_displayServerType = X11DisplayServerType;
 
         bool m_started { false };
+        bool m_sessionEstablished { false };
+        bool m_biometricActiveSession { false };
+        bool m_biometricStopping { false };
 
         int m_terminalId = -1;
         int m_sessionTerminalId = 0;
@@ -101,23 +112,35 @@ namespace SDDM {
         QString m_passPhrase;
         QString m_sessionName;
         QString m_reuseSessionId;
+        QString m_biometricReuseSessionId;
 
         Session m_autologinSession;
+        Session m_biometricSession;
 
         Auth *m_auth { nullptr };
+        Auth *m_biometricAuth { nullptr };
         DisplayServer *m_displayServer { nullptr };
         Seat *m_seat { nullptr };
         SocketServer *m_socketServer { nullptr };
         QPointer<QLocalSocket> m_socket;
+        QPointer<QLocalSocket> m_greeterSocket;
         Greeter *m_greeter { nullptr };
 
     private slots:
+        void slotGreeterConnected(QLocalSocket *socket);
         void slotRequestChanged();
         void slotAuthenticationFinished(const QString &user, bool success);
         void slotSessionStarted(bool success);
         void slotHelperFinished(Auth::HelperExitStatus status);
         void slotAuthInfo(const QString &message, Auth::Info info);
         void slotAuthError(const QString &message, Auth::Error error);
+
+        void slotBiometricRequestChanged();
+        void slotBiometricAuthenticationFinished(const QString &user, bool success);
+        void slotBiometricSessionStarted(bool success);
+        void slotBiometricHelperFinished(Auth::HelperExitStatus status);
+        void slotBiometricAuthInfo(const QString &message, Auth::Info info);
+        void slotBiometricAuthError(const QString &message, Auth::Error error);
     };
 }
 

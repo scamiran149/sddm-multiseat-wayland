@@ -251,6 +251,7 @@ namespace SDDM {
     {
         // Connect to the daemon
         m_proxy = new GreeterProxy(m_socket);
+        m_proxy->setTestMode(m_testing);
         if (!m_testing && !m_proxy->isConnected()) {
             qCritical() << "Cannot connect to the daemon - is it running?";
             QCoreApplication::exit(EXIT_FAILURE);
@@ -308,6 +309,7 @@ namespace SDDM {
 
             connect(m_idleController, &IdleController::idle, this, [this]() {
                 qDebug() << "Greeter going idle";
+                m_proxy->pauseBiometricForIdle();
                 m_dpmsManager->screenOff();
                 m_login1Idle->setIdle(true);
             });
@@ -316,6 +318,7 @@ namespace SDDM {
                 qDebug() << "Greeter resumed from idle";
                 m_dpmsManager->screenOn();
                 m_login1Idle->setIdle(false);
+                m_proxy->resumeBiometricFromIdle();
             });
 
             // Install event filter on the application to detect user activity

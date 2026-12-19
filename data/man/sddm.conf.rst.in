@@ -296,6 +296,22 @@ The `UserAuthFile=` option was removed, the file is always created as
 	D-Bus method name for the screen-on call.
 	Default value is empty.
 
+[Biometric] section:
+
+`EnableFingerprint=`
+	Enable parallel fingerprint/biometric authentication in the greeter
+	when available. Can be either "true" or "false".
+	Default value is true.
+
+`PamService=`
+	PAM service name used by the parallel biometric authentication helper.
+	Default value is "sddm-fingerprint".
+
+`AllowedSeats=`
+	Comma-separated list of logind seat names on which parallel biometric
+	authentication is allowed.
+	Default value is "seat0".
+
 SEE ALSO
 ========
 

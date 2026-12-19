@@ -129,6 +129,7 @@ namespace SDDM {
 
                     // emit signal
                     emit connected();
+                    emit greeterConnected(socket);
                 }
                 break;
                 case GreeterMessages::Login: {
@@ -183,6 +184,19 @@ namespace SDDM {
                     daemonApp->powerManager()->hybridSleep();
                 }
                 break;
+                case GreeterMessages::StartBiometric: {
+                    qDebug() << "Message received from greeter: StartBiometric";
+                    QString user;
+                    Session session;
+                    input >> user >> session;
+                    emit startBiometric(socket, user, session);
+                }
+                break;
+                case GreeterMessages::StopBiometric: {
+                    qDebug() << "Message received from greeter: StopBiometric";
+                    emit stopBiometric(socket);
+                }
+                break;
                 default: {
                     // log message
                     qWarning() << "Unknown message" << message;
@@ -202,5 +216,29 @@ namespace SDDM {
 
     void SocketServer::informationMessage(QLocalSocket *socket, const QString &message) {
         SocketWriter(socket) << quint32(DaemonMessages::InformationMessage) << message;
+    }
+
+    void SocketServer::biometricAvailable(QLocalSocket *socket, bool available) {
+        if (!socket)
+            return;
+        SocketWriter(socket) << quint32(DaemonMessages::BiometricAvailable) << quint32(available ? 1 : 0);
+    }
+
+    void SocketServer::biometricStateChanged(QLocalSocket *socket, quint32 state) {
+        if (!socket)
+            return;
+        SocketWriter(socket) << quint32(DaemonMessages::BiometricStateChanged) << state;
+    }
+
+    void SocketServer::biometricInfoMessage(QLocalSocket *socket, const QString &message) {
+        if (!socket)
+            return;
+        SocketWriter(socket) << quint32(DaemonMessages::BiometricInfoMessage) << message;
+    }
+
+    void SocketServer::biometricErrorMessage(QLocalSocket *socket, const QString &message) {
+        if (!socket)
+            return;
+        SocketWriter(socket) << quint32(DaemonMessages::BiometricErrorMessage) << message;
     }
 }

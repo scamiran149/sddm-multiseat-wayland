@@ -42,3 +42,4 @@ execute_after_dh_fixperms-arch:
 execute_after_dh_installpam:
 	dh_installpam --name=sddm-autologin
 	dh_installpam --name=sddm-greeter
+	dh_installpam --name=sddm-fingerprint

@@ -219,7 +219,9 @@ namespace SDDM {
 
         QString service = QStringLiteral("sddm");
 
-        if (user == QStringLiteral("sddm") && m_greeter)
+        if (!m_service.isEmpty())
+            service = m_service;
+        else if (user == QStringLiteral("sddm") && m_greeter)
             service = QStringLiteral("sddm-greeter");
         else if (m_autologin)
             service = QStringLiteral("sddm-autologin");

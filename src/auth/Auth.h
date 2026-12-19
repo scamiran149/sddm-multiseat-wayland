@@ -57,6 +57,7 @@ namespace SDDM {
         Q_PROPERTY(QByteArray cookie READ cookie WRITE setCookie NOTIFY cookieChanged)
         Q_PROPERTY(QString user READ user WRITE setUser NOTIFY userChanged)
         Q_PROPERTY(QString session READ session WRITE setSession NOTIFY sessionChanged)
+        Q_PROPERTY(QString service READ service WRITE setService NOTIFY serviceChanged)
         Q_PROPERTY(AuthRequest* request READ request NOTIFY requestChanged)
     public:
         explicit Auth(const QString &user = QString(), const QString &session = QString(), bool autologin = false, QObject *parent = 0, bool verbose = false);
@@ -98,6 +99,7 @@ namespace SDDM {
         const QByteArray &cookie() const;
         const QString &user() const;
         const QString &session() const;
+        const QString &service() const;
         AuthRequest *request();
         /**
          * True if an authentication or session is in progress
@@ -118,6 +120,11 @@ namespace SDDM {
         * @param value value
         */
         void insertEnvironment(const QString &key, const QString &value);
+
+        /**
+         * Clears all environment variables previously inserted for the session.
+         */
+        void clearEnvironment();
 
         /**
         * Set mode to autologin.
@@ -157,6 +164,12 @@ namespace SDDM {
         void setSession(const QString &path);
 
         /**
+         * Set the PAM service name to use for authentication.
+         * @param service PAM service name
+         */
+        void setService(const QString &service);
+
+        /**
          * Set the display server cookie, to be inserted into the user's $XAUTHORITY
          * @param cookie cookie data
          */
@@ -181,6 +194,7 @@ namespace SDDM {
         void userChanged();
         void displayServerCommandChanged();
         void sessionChanged();
+        void serviceChanged();
         void requestChanged();
 
         /**
