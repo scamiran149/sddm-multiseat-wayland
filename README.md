@@ -63,6 +63,95 @@ CompositorCommand=kwin_wayland --drm --no-lockscreen --no-global-shortcuts --loc
 # SeatDrmOverride=seat0=/dev/dri/card0,seat1=/dev/dri/card1
 ```
 
+## GREETER IDLE & COMPOSITOR DPMS (FORK FEATURE)
+
+This fork adds configurable inactivity handling to `sddm-greeter` under the `[GreeterIdle]` section of `sddm.conf` (or `/etc/sddm.conf.d/*.conf`):
+
+* `IdleTimeout=600` (default, in seconds): After inactivity, the greeter powers off connected outputs, sets the `logind` session idle hint to `true`, and pauses parallel biometric authentication. Activity resumes the display, clears the idle hint, and re-arms biometric authentication. Set to `0` to disable idle handling.
+* `DpmsOffService`, `DpmsOffPath`, `DpmsOffInterface`, `DpmsOffMethod` and `DpmsOnService`, `DpmsOnPath`, `DpmsOnInterface`, `DpmsOnMethod` (all default to empty): When empty (or only partially set), `DpmsManager` uses the native Wayland `KWinDpmsBackend` (`org_kde_kwin_dpms_manager`). When all four `DpmsOff*` and all four `DpmsOn*` keys are specified, `DpmsManager` invokes those D-Bus methods instead (session bus, falling back to system bus, passing boolean `true` for screen off / `false` for screen on — e.g. `org.kde.KWin` `/ScreenSaver` `org.freedesktop.ScreenSaver` `SetActive`, as documented in `data/man/sddm.conf.rst.in`).
+
+## PARALLEL BIOMETRIC AUTHENTICATION & TPM 2.0 KWALLET UNLOCK (FORK FEATURE)
+
+This fork supports non-blocking fingerprint authentication running concurrently alongside normal password entry, plus an optional hardware TPM 2.0 bridge to unlock KWallet and GNOME Keyring on cold-boot biometric login.
+
+### Architecture
+
+* **Dual Concurrent `sddm-helper` Sessions:** `Display` runs two independent `Auth` helpers in parallel: `m_auth` executes stock `/etc/pam.d/sddm` password authentication, while `m_biometricAuth` launches `sddm-helper --service <PamService>` (default `/etc/pam.d/sddm-fingerprint`). Stock `/etc/pam.d/sddm` and `/etc/pam.d/common-auth` remain 100% unmodified.
+* **Automatic `fprintd` Enrollment Check:** When the configured biometric PAM service references `pam_fprintd.so`, the daemon queries `net.reactivated.Fprint` (`GetDefaultDevice` on `/net/reactivated/Fprint/Manager` and `ListEnrolledFingers` on `net.reactivated.Fprint.Device`, 1500 ms D-Bus timeout) and skips starting `m_biometricAuth` if no device or enrolled fingers exist for the selected user.
+* **Per-Seat Filtering:** Biometric auth is gated by `[Biometric]` `EnableFingerprint`, `AllowedSeats`, and the existence of the configured `PamService` file under `/etc/pam.d` or `/usr/lib/pam.d`.
+* **Deferred VT Allocation:** For biometric authentication, `prepareSessionLaunch()` (VT allocation and session environment setup) runs only after `m_biometricAuth` actually wins authentication, preventing idle or cancelled fingerprint helpers from allocating VTs.
+* **Fast Pre-Session `SIGTERM` Race Cancellation:** While `sddm-helper` is inside `start()`/`authenticate()`, it installs a `SIGTERM` handler that exits immediately with `Auth::HELPER_AUTH_ERROR` (restoring the normal handler once authenticated), allowing the losing helper to terminate cleanly as soon as the winning method succeeds. Failed-login `/var/log/btmp` logging is skipped whenever `--service` is non-empty so biometric timeouts and cancellations do not spam `btmp`.
+* **Idle / DPMS Pause & Resume:** On `[GreeterIdle]` timeout, `GreeterApp` calls `pauseBiometricForIdle()` before powering off outputs; on user activity, it powers outputs back on and calls `resumeBiometricFromIdle()`.
+
+### Configuration (`/etc/sddm.conf.d/30-biometric.conf`)
+
+```ini
+[Theme]
+Current=kubuntu-fprint
+
+[Biometric]
+EnableFingerprint=true
+PamService=sddm-fingerprint
+AllowedSeats=seat0
+```
+
+All three `[Biometric]` keys above also match their compiled-in defaults (`EnableFingerprint=true`, `PamService=sddm-fingerprint`, `AllowedSeats=seat0`).
+
+### QML Theme API (`sddm` context object)
+
+The `sddm` (`GreeterProxy`) context object exposes the following biometric interface to QtQuick themes (see [`src/greeter/GreeterProxy.h`](src/greeter/GreeterProxy.h) and [`src/common/Messages.h`](src/common/Messages.h)):
+
+* **Properties (`Q_PROPERTY`):**
+  * `biometricAvailable` (`bool`, notify `biometricAvailableChanged(available)`) — whether biometric auth is enabled and permitted on the current seat.
+  * `biometricState` (`int`, notify `biometricStateChanged(state)`) — current `SDDM::BiometricState` value:
+    * `0` — `BiometricIdle`
+    * `1` — `BiometricRunning`
+    * `2` — `BiometricPaused`
+    * `3` — `BiometricAuthenticated`
+* **Signals:**
+  * `biometricAvailableChanged(bool available)`
+  * `biometricStateChanged(int state)`
+  * `biometricInfoMessage(const QString &message)`
+  * `biometricErrorMessage(const QString &message)`
+* **Slots / Invokable Methods:**
+  * `startBiometric(const QString &user, int sessionIndex)` — start parallel biometric authentication for `user` and session index `sessionIndex` (no-op in `--test-mode`).
+  * `stopBiometric()` — cancel any active pre-session biometric helper and return state to `BiometricIdle`.
+  * `pauseBiometricForIdle()` / `resumeBiometricFromIdle()` — pause and re-arm biometric authentication across greeter idle transitions.
+  * `simulateBiometricEvent(const QString &kind, const QString &message = QString())` (`Q_INVOKABLE`) — `--test-mode` only helper accepting `"listening"`, `"info"`, `"error"`, `"timeout"`, or `"success"`.
+
+See [`extras/themes/kubuntu-fprint/README.md`](extras/themes/kubuntu-fprint/README.md) for the reference Plasma 6 Breeze / Kubuntu theme implementing this API.
+
+### Hardware TPM 2.0 KWallet / Keyring Bridge (`extras/pam-tpm-authtok/`)
+
+Fingerprint authentication alone does not supply a password (`PAM_AUTHTOK`) to unlock KWallet or GNOME Keyring on cold boot. This fork includes `pam_tpm_authtok.so` and the root enrollment CLI `tpm-kwallet-seal`:
+
+* `tpm-kwallet-seal` seals the user's keyring password using `systemd-creds --with-key=host+tpm2` (binding to both `/var/lib/systemd/credential.secret` and the hardware TPM 2.0 device) into `/etc/security/kwallet-tpm/<user>.cred`.
+* In `/etc/pam.d/sddm-fingerprint` (`debian/sddm.sddm-fingerprint.pam`), `-auth optional pam_tpm_authtok.so` runs immediately after `auth requisite pam_fprintd.so max-tries=3 timeout=20` and before `-auth optional pam_gnome_keyring.so` and `-auth optional pam_kwallet5.so`. It decrypts into an `mlock()`ed 1024-byte buffer, sets `PAM_AUTHTOK`, wipes the buffer with `explicit_bzero()`, and returns `PAM_IGNORE` on any error so login is never blocked.
+
+See [`extras/pam-tpm-authtok/README.md`](extras/pam-tpm-authtok/README.md) for full details, module options, security guarantees, and test instructions.
+
+### Ubuntu 26.04 Wayland Build & Safe Host Deployment
+
+The Debian packaging targets Wayland-only Ubuntu 26.04 (without legacy X11 hard dependencies). Build and deploy safely without interrupting a live desktop session:
+
+```bash
+# 1. Build the SDDM Debian package
+dpkg-buildpackage -us -uc -b
+
+# 2. Build the TPM 2.0 KWallet/Keyring PAM module
+make -C extras/pam-tpm-authtok
+
+# 3. Install package, PAM module, kubuntu-fprint theme, and /etc/sddm.conf.d/30-biometric.conf
+#    (holds sddm, verifies stock /etc/pam.d/sddm & common-auth hashes, runs offscreen greeter check,
+#     and does NOT restart sddm.service)
+sudo ./extras/deploy-host.sh
+
+# 4. Optional: enroll your password for TPM-backed KWallet/Keyring unlock on fingerprint login
+sudo /usr/local/sbin/tpm-kwallet-seal <username>
+```
+
+Companion open-source FocalTech `2808:c652` libfprint driver: <https://github.com/scamiran149/libfprint_focaltechc652>.
+
 ## SCREENSHOTS
 
 ![sample screenshot](https://raw.github.com/sddm/sddm/master/src/greeter/theme/maui.jpg)
